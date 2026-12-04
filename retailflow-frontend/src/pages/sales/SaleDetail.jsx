@@ -26,7 +26,9 @@ function returnable(sale, returns) {
     const cur = map.get(String(it.productId))
     if (cur) cur.returned = (cur.returned || 0) + (Number(it.quantity) || 0)
   }
-  return [...map.values()].map(r => ({ ...r, returned: r.returned || 0, left: r.sold - (r.returned || 0), unit_refund: r.gross / r.sold }))
+  const gross = [...map.values()].reduce((s, r) => s + r.gross, 0)
+  const ratio = gross > 0 && sale.discountAmount > 0 ? Math.min(1, sale.totalAmount / gross) : 1
+  return [...map.values()].map(r => ({ ...r, returned: r.returned || 0, left: r.sold - (r.returned || 0), unit_refund: (r.gross / r.sold) * ratio }))
 }
 
 function ReturnModal({ sale, rows, open, onClose }) {

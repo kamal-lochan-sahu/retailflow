@@ -25,6 +25,12 @@ const soldByProduct = (sale) => {
   return map
 }
 
+// Share of each line's price the customer really paid, after the bill-level discount and rounding.
+const paidRatio = (sale) => {
+  const gross = (sale.items || []).reduce((s, l) => s + (Number(l.total) || 0) + (Number(l.gstAmount) || 0), 0)
+  return gross > 0 && Number(sale.discountAmount) > 0 ? Math.min(1, sale.totalAmount / gross) : 1
+}
+
 const returnedByProduct = async (saleId) => {
   const prior = await SaleReturn.find({ saleId }).lean()
   const map = new Map()
@@ -69,12 +75,18 @@ export const createReturn = asyncHandler(async (req, res) => {
       productId: it.productId,
       name: line.name,
       quantity: qty,
-      amount: r2((line.gross / line.qty) * qty),
+      amount: r2((line.gross / line.qty) * qty * paidRatio(sale)),
       reason: it.reason ? String(it.reason).slice(0, 200) : undefined,
     })
   }
 
   const totalAmount = r2(clean.reduce((s, i) => s + i.amount, 0))
+  if (refundMode === 'credit') {
+    const buyer = await Customer.findOne({ _id: sale.customerId, ownerId: req.scopeOwnerId }).lean()
+    if (!buyer || totalAmount > buyer.outstandingBalance + 0.005)
+      throw new ApiError(400, `Refund is more than the customer's udhaar (${buyer?.outstandingBalance || 0}). Refund by cash or UPI.`)
+  }
+
   const returnNumber = await generateBillNumber(req.scopeOwnerId, 'RTN')
 
   const saleReturn = await SaleReturn.create({

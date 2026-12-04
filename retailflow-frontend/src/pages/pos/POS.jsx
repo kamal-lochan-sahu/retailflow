@@ -109,6 +109,7 @@ export default function POS() {
 
   const handleCheckout = async () => {
     if (!cart.length) return toast.error('Cart is empty')
+    if (payMode === 'credit' && !customer) return toast.error('Select a customer for an udhaar sale')
     setSubmitting(true)
     // clientId makes the sale idempotent: if the response is lost and we fall back to
     // the offline queue, the server recognises it and never bills twice.

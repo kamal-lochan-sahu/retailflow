@@ -6,6 +6,9 @@ import { ApiResponse } from '../utils/ApiResponse.js'
 import { asyncHandler } from '../utils/asyncHandler.js'
 import { sendUdhaarReminder } from '../utils/whatsapp.utils.js'
 
+const CREDIT_CONTROLS = ['creditLimit', 'isBlocked']
+const canSetCredit = (req) => ['owner', 'manager'].includes(req.user.role)
+
 export const getCustomers = asyncHandler(async (req, res) => {
   const { page=1, limit=20, search, type, blocked } = req.query
   const filter = { ownerId: req.scopeOwnerId }
@@ -33,7 +36,9 @@ export const getCustomer = asyncHandler(async (req, res) => {
 export const createCustomer = asyncHandler(async (req, res) => {
   const existing = await Customer.findOne({ ownerId: req.scopeOwnerId, phone: req.body.phone })
   if (existing) throw new ApiError(409, 'Customer with this phone already exists')
-  const customer = await Customer.create({ ...req.body, ownerId: req.scopeOwnerId })
+  const { outstandingBalance, loyaltyPoints, totalLoyaltyEarned, totalPurchase, visitCount, lastVisit, ...fields } = req.body
+  if (!canSetCredit(req)) for (const k of CREDIT_CONTROLS) delete fields[k]
+  const customer = await Customer.create({ ...fields, ownerId: req.scopeOwnerId })
   res.status(201).json(new ApiResponse(201, customer, 'Customer created'))
 })
 
@@ -41,6 +46,16 @@ export const updateCustomer = asyncHandler(async (req, res) => {
   // Money / loyalty counters move only through sales, udhaar payments and returns — never by a direct edit
   // (otherwise any cashier could zero a customer's udhaar balance with one PUT).
   const { outstandingBalance, loyaltyPoints, totalLoyaltyEarned, totalPurchase, visitCount, lastVisit, ...changes } = req.body
+  if (!canSetCredit(req)) {
+    const current = await Customer.findOne({ _id: req.params.id, ownerId: req.scopeOwnerId }).lean()
+    if (!current) throw new ApiError(404, 'Customer not found')
+    // The edit form sends every field back, so only a real change is refused.
+    const same = { creditLimit: v => Number(v) === (current.creditLimit || 0), isBlocked: v => v === !!current.isBlocked }
+    for (const k of CREDIT_CONTROLS) {
+      if (changes[k] !== undefined && !same[k](changes[k])) throw new ApiError(403, 'Only a manager or owner can change credit limit or block status')
+      delete changes[k]
+    }
+  }
   const customer = await Customer.findOneAndUpdate(
     { _id: req.params.id, ownerId: req.scopeOwnerId },
     changes, { new: true }

@@ -1,3 +1,4 @@
+import mongoose from 'mongoose'
 import UdhaarLedger from '../models/UdhaarLedger.js'
 import Customer from '../models/Customer.js'
 import { ApiError } from '../utils/ApiError.js'
@@ -18,15 +19,22 @@ export const getCustomerLedger = asyncHandler(async (req, res) => {
 })
 
 export const recordPayment = asyncHandler(async (req, res) => {
-  const { customerId, amount, paymentMode, note } = req.body
+  const { customerId, paymentMode, note } = req.body
+  const amount = Math.round(Number(req.body.amount) * 100) / 100
+  if (!mongoose.isValidObjectId(customerId)) throw new ApiError(400, 'Valid customerId is required')
+  if (!(amount > 0) || !Number.isFinite(amount)) throw new ApiError(400, 'Payment amount must be more than 0')
 
-  const customer = await Customer.findOne({ _id: customerId, ownerId: req.scopeOwnerId })
-  if (!customer) throw new ApiError(404, 'Customer not found')
-  if (amount > customer.outstandingBalance) throw new ApiError(400, 'Payment exceeds outstanding balance')
-
-  const newBalance = customer.outstandingBalance - amount
-
-  await Customer.findByIdAndUpdate(customerId, { outstandingBalance: newBalance })
+  // One atomic step: two payments at the same moment can't overwrite each other.
+  const updated = await Customer.findOneAndUpdate(
+    { _id: customerId, ownerId: req.scopeOwnerId, outstandingBalance: { $gte: amount } },
+    { $inc: { outstandingBalance: -amount } },
+    { new: true }
+  )
+  if (!updated) {
+    if (!await Customer.exists({ _id: customerId, ownerId: req.scopeOwnerId })) throw new ApiError(404, 'Customer not found')
+    throw new ApiError(400, 'Payment exceeds outstanding balance')
+  }
+  const newBalance = updated.outstandingBalance
 
   await UdhaarLedger.create({
     ownerId: req.scopeOwnerId, customerId,

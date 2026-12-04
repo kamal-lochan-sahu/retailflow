@@ -8,6 +8,8 @@ import { posRuleViolations, discountOverflow } from '../utils/posRules.utils.js'
 import { ApiError } from '../utils/ApiError.js'
 import { ApiResponse } from '../utils/ApiResponse.js'
 import { asyncHandler } from '../utils/asyncHandler.js'
+import { resolveCredit, creditProblem } from '../utils/credit.utils.js'
+import { reserveStock } from '../utils/stock.utils.js'
 import { generateBillNumber } from '../utils/billNumber.utils.js'
 import SaleReturn from '../models/SaleReturn.js'
 import { createBillPDF } from '../utils/pdf.utils.js'
@@ -130,10 +132,14 @@ export const createSale = asyncHandler(async (req, res) => {
   const preTaxTotal = subtotal - appliedDiscount
   const totalAmount = Math.round(preTaxTotal + gstAmount)
 
-  let creditAmount = 0
-  if (paymentMode === 'credit') creditAmount = totalAmount
-  else if (paymentMode === 'split' && payments)
-    creditAmount = payments.find(p => p.mode === 'credit')?.amount || 0
+  const { creditAmount, problem: splitProblem } = resolveCredit({ paymentMode, payments, totalAmount })
+  if (splitProblem) throw new ApiError(400, splitProblem)
+
+  // The customer must belong to this shop, and udhaar must be within their limit.
+  const buyer = customerId ? await Customer.findOne({ _id: customerId, ownerId }).lean() : null
+  if (customerId && !buyer) throw new ApiError(404, 'Customer not found')
+  const udhaarProblem = creditProblem({ role: req.user.role, customer: buyer, creditAmount })
+  if (udhaarProblem) throw new ApiError(buyer ? 403 : 400, udhaarProblem)
 
   let pointsEarned = 0
   if (settings?.loyalty?.enabled && customerId)
@@ -141,45 +147,37 @@ export const createSale = asyncHandler(async (req, res) => {
 
   const billNumber = await generateBillNumber(ownerId, settings?.billing?.prefix || 'INV')
 
-  const sale = await Sale.create({
-    ownerId, branchId, billNumber, counterId,
-    clientId: clientId || undefined,
-    customerId: customerId || null,
-    staffId: req.user._id,
-    items: enrichedItems,
-    subtotal: Math.round(subtotal),
-    discountAmount: appliedDiscount,
-    discountType,
-    gstAmount: Math.round(gstAmount),
-    roundOff: 0,
-    totalAmount,
-    paymentMode,
-    payments: paymentMode === 'split' ? payments : [{ mode: paymentMode, amount: totalAmount }],
-    creditAmount,
-    paidAmount: totalAmount - creditAmount,
-    pointsEarned,
-    pointsRedeemed,
-    notes,
-    isGstBill,
-    status: 'completed',
-  })
+  // Stock is taken first, all items or none, so a failed bill leaves nothing behind.
+  const releaseStock = await reserveStock(ownerId, enrichedItems)
+  if (!releaseStock) throw new ApiError(409, 'Stock changed during checkout. Please retry.')
 
-  // ── FIX: Bulk stock deduction (was N+1 loop) ──────────────
-  const bulkOps = enrichedItems.map(item => ({
-    updateOne: {
-      filter: {
-        _id:   item.productId,
-        stock: { $gte: item.quantity }, // atomic guard
-      },
-      update: { $inc: { stock: -item.quantity } }
-    }
-  }))
-  const bulkResult = await Product.bulkWrite(bulkOps, { ordered: false })
-
-  // If any stock update failed (race condition), void sale and throw
-  if (bulkResult.modifiedCount < enrichedItems.length) {
-    await Sale.findByIdAndUpdate(sale._id, { status: 'void' })
-    throw new ApiError(409, 'Stock changed during checkout. Please retry.')
+  let sale
+  try {
+    sale = await Sale.create({
+      ownerId, branchId, billNumber, counterId,
+      clientId: clientId || undefined,
+      customerId: customerId || null,
+      staffId: req.user._id,
+      items: enrichedItems,
+      subtotal: Math.round(subtotal),
+      discountAmount: appliedDiscount,
+      discountType,
+      gstAmount: Math.round(gstAmount),
+      roundOff: 0,
+      totalAmount,
+      paymentMode,
+      payments: paymentMode === 'split' ? payments : [{ mode: paymentMode, amount: totalAmount }],
+      creditAmount,
+      paidAmount: totalAmount - creditAmount,
+      pointsEarned,
+      pointsRedeemed,
+      notes,
+      isGstBill,
+      status: 'completed',
+    })
+  } catch (err) {
+    await releaseStock()
+    throw err
   }
 
   // ── FIX: Atomic udhaar update (was race condition) ─────────
@@ -315,13 +313,16 @@ export const syncOfflineSale = asyncHandler(async (req, res) => {
   const appliedDiscount = discountType === 'percent' ? (subtotal * discountAmount) / 100 : discountAmount
   const totalAmount     = Math.round(subtotal - appliedDiscount + gstAmount)
 
-  let creditAmount = 0
-  if (paymentMode === 'credit') creditAmount = totalAmount
-  else if (paymentMode === 'split' && payments)
-    creditAmount = payments.find(p => p.mode === 'credit')?.amount || 0
+  const { creditAmount, problem: splitProblem } = resolveCredit({ paymentMode, payments, totalAmount })
+  const buyer = customerId ? await Customer.findOne({ _id: customerId, ownerId }).lean() : null
+  const buyerId = buyer ? customerId : null
+  if (splitProblem) ruleProblems.push(splitProblem)
+  if (customerId && !buyer) ruleProblems.push('Customer on this bill was not found in this shop')
+  const udhaarProblem = creditProblem({ role: req.user.role, customer: buyer, creditAmount })
+  if (udhaarProblem) ruleProblems.push(udhaarProblem)
 
   let pointsEarned = 0
-  if (settings?.loyalty?.enabled && customerId)
+  if (settings?.loyalty?.enabled && buyerId)
     pointsEarned = Math.floor(totalAmount * (settings.loyalty.pointsPerRupee || 1))
 
   // The real, sequential bill number can only be assigned by the server — so it's
@@ -330,7 +331,7 @@ export const syncOfflineSale = asyncHandler(async (req, res) => {
 
   const sale = await Sale.create({
     ownerId, branchId, billNumber, counterId, clientId,
-    customerId: customerId || null,
+    customerId: buyerId,
     staffId: req.user._id,
     items: enrichedItems,
     subtotal: Math.round(subtotal),
@@ -354,7 +355,7 @@ export const syncOfflineSale = asyncHandler(async (req, res) => {
     needsReview: oversold.length > 0 || ruleProblems.length > 0,
     reviewReason: [
       oversold.length ? `Sold offline with insufficient stock: ${oversold.join('; ')}` : '',
-      ruleProblems.length ? `Price/discount rules: ${ruleProblems.join('; ')}` : '',
+      ruleProblems.length ? `Billing rules: ${ruleProblems.join('; ')}` : '',
     ].filter(Boolean).join(' | ') || undefined,
   })
 
@@ -363,8 +364,8 @@ export const syncOfflineSale = asyncHandler(async (req, res) => {
     updateOne: { filter: { _id: item.productId }, update: { $inc: { stock: -item.quantity } } }
   })), { ordered: false })
 
-  if (customerId) {
-    await Customer.findByIdAndUpdate(customerId, {
+  if (buyerId) {
+    await Customer.findByIdAndUpdate(buyerId, {
       $inc: {
         outstandingBalance: creditAmount,
         loyaltyPoints:      pointsEarned - pointsRedeemed,
@@ -376,10 +377,10 @@ export const syncOfflineSale = asyncHandler(async (req, res) => {
     })
   }
 
-  if (creditAmount > 0 && customerId) {
-    const updatedCustomer = await Customer.findById(customerId).select('outstandingBalance').lean()
+  if (creditAmount > 0 && buyerId) {
+    const updatedCustomer = await Customer.findById(buyerId).select('outstandingBalance').lean()
     await UdhaarLedger.create({
-      ownerId, customerId,
+      ownerId, customerId: buyerId,
       type:    'credit',
       saleId:  sale._id,
       amount:  creditAmount,
