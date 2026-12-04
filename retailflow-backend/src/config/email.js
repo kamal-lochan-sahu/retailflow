@@ -60,7 +60,9 @@ export const sendEmail = async ({ to, subject, html, text }) => {
   if (!isEmailConfigured()) throw new Error(`Email not configured (EMAIL_PROVIDER=${provider})`)
 
   if (provider === 'log') {
-    console.log(`[email:log] to=${to} subject="${subject}"\n${text || String(html).replace(/<[^>]+>/g, ' ')}`)
+    // Strip tags but keep link targets: the reset link lives in an href, which plain stripping would lose.
+    const body = text || String(html).replace(/<a\s[^>]*href="([^"]+)"[^>]*>([^<]*)<\/a>/gi, '$2: $1').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim()
+    console.log(`[email:log] to=${to} subject="${subject}"\n${body}`)
     return { provider }
   }
   if (provider === 'brevo') {

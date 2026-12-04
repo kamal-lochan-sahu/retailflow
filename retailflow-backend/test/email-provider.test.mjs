@@ -75,3 +75,10 @@ test('smtp provider uses the transporter; unconfigured throws', async () => {
   delete process.env.SMTP_USER
   await assert.rejects(sendEmail(mail), /not configured/)
 })
+
+test('log mode keeps link targets (reset link is in an href)', async () => {
+  process.env.EMAIL_PROVIDER = 'log'
+  const lines = []; const orig = console.log; console.log = (...a) => lines.push(a.join(' '))
+  try { await sendEmail({ to: 'c@x.in', subject: 'Reset', html: '<p>Hi</p><a href="https://app.example.com/reset-password/abc123" style="x">Reset Password</a>' }) } finally { console.log = orig }
+  assert.ok(lines[0].includes('Reset Password: https://app.example.com/reset-password/abc123'))
+})
